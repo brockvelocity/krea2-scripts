@@ -186,7 +186,7 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
   # Order matters: the files every workflow needs come first, so the pod is usable
   # as early as possible, then the optional LoRAs.
   ALL_DOWNLOAD_QUEUE=(
-    "${HF_MODELS[museByStableYogi_v35Int8Extended.safetensors]}|$MODELS_DIR/diffusion_models"
+    "https://civitai.com/api/download/models/3425119|$MODELS_DIR/diffusion_models" # Muse v4
     "${HF_MODELS[qwen3vl_4b_fp8_scaled.safetensors]}|$MODELS_DIR/text_encoders"
     "${HF_MODELS[qwen_image_vae.safetensors]}|$MODELS_DIR/vae"
     #"${HF_MODELS[realism_engine_krea2_v2.safetensors]}|$MODELS_DIR/loras"
@@ -201,6 +201,8 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
     "https://civitai.red/api/download/models/3337902?fileId=3224455|$MODELS_DIR/loras" #SNOFS Photo Slider
     #"https://civitai.red/api/download/models/3158148?fileId=3038921|$MODELS_DIR/loras" #Penis Length
     #"https://civitai.red/api/download/models/3142123?fileId=3022358|$MODELS_DIR/loras" #Penis Girth
+    "https://civitai.red/api/download/models/3422399?fileId=3316629|$MODELS_DIR/loras" #Boringness Begone
+    "https://civitai.red/api/download/models/3107521?fileId=2987468|$MODELS_DIR/loras" #Cutify
   )
 
   # Change 3: a rolling download pool. Instead of downloading in pairs and waiting
