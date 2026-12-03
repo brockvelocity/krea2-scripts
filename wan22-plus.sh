@@ -66,14 +66,14 @@ FILES=(
   # LoRAs from the original setup
   "$HF/lightx2v/Wan2.2-Distill-Loras/resolve/main/wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022.safetensors|loras"
   "$HF/lightx2v/Wan2.2-Distill-Loras/resolve/main/wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022.safetensors|loras"
-  "$HF/Kijai/WanVideo_comfy/resolve/main/LoRAs/VBVR/Wan22_I2V_VBVR_HIGH_rank_64_fp16.safetensors|loras"
+  #"$HF/Kijai/WanVideo_comfy/resolve/main/LoRAs/VBVR/Wan22_I2V_VBVR_HIGH_rank_64_fp16.safetensors|loras"
   "$HF/skhaai/airebels/resolve/main/models/wan2.2_i2v_high_ulitmate_pussy_asshole.safetensors|loras"
   "$HF/skhaai/airebels/resolve/main/models/wan2.2_i2v_low_ulitmate_pussy_asshole.safetensors|loras"
   # Your extra LoRAs (Civitai)
   "https://civitai.red/api/download/models/2714033?fileId=2599688|loras"   # high noise
   "https://civitai.red/api/download/models/2714048?fileId=2599700|loras"   # low noise
-  "https://civitai.red/api/download/models/2325788?fileId=2215936|loras|wan22-ultimatedeepthroat-i2v-102epoc-high-k3nk.safetensors"
-  "https://civitai.red/api/download/models/2191446?fileId=2084409|loras|wan22-ultimatedeepthroat-I2V-101epoc-low-k3nk.safetensors"
+  #"https://civitai.red/api/download/models/2325788?fileId=2215936|loras|wan22-ultimatedeepthroat-i2v-102epoc-high-k3nk.safetensors"
+  #"https://civitai.red/api/download/models/2191446?fileId=2084409|loras|wan22-ultimatedeepthroat-I2V-101epoc-low-k3nk.safetensors"
 )
 
 # =============================================================================
