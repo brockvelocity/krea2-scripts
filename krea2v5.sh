@@ -186,7 +186,7 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
   # Order matters: the files every workflow needs come first, so the pod is usable
   # as early as possible, then the optional LoRAs.
   ALL_DOWNLOAD_QUEUE=(
-    "https://civitai.com/api/download/models/3425119|$MODELS_DIR/diffusion_models" # Muse v4
+    "https://civitai.red/api/download/models/3425119|$MODELS_DIR/diffusion_models" # Muse v4
     "${HF_MODELS[qwen3vl_4b_fp8_scaled.safetensors]}|$MODELS_DIR/text_encoders"
     "${HF_MODELS[qwen_image_vae.safetensors]}|$MODELS_DIR/vae"
     #"${HF_MODELS[realism_engine_krea2_v2.safetensors]}|$MODELS_DIR/loras"
