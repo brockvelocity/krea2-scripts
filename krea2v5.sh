@@ -202,9 +202,10 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
     #"https://civitai.red/api/download/models/3158148?fileId=3038921|$MODELS_DIR/loras" #Penis Length
     #"https://civitai.red/api/download/models/3142123?fileId=3022358|$MODELS_DIR/loras" #Penis Girth
     "https://civitai.red/api/download/models/3422399?fileId=3316629|$MODELS_DIR/loras" #Boringness Begone
-    "https://civitai.red/api/download/models/3107521?fileId=2987468|$MODELS_DIR/loras" #Cutify
-    "https://civitai.red/api/download/models/3256167?fileId=3139313|$MODELS_DIR/loras" #Leaked Nudes
-    "https://civitai.red/api/download/models/3123867?fileId=3004303|$MODELS_DIR/loras" #Candid slider (3-9 rec range)
+    #"https://civitai.red/api/download/models/3107521?fileId=2987468|$MODELS_DIR/loras" #Cutify
+    #"https://civitai.red/api/download/models/3256167?fileId=3139313|$MODELS_DIR/loras" #Leaked Nudes
+    #"https://civitai.red/api/download/models/3123867?fileId=3004303|$MODELS_DIR/loras" #Candid slider (3-9 rec range)
+    "https://civitai.red/api/download/models/3450051?fileId=3349864|$MODELS_DIR/loras" #Ugly slider
   )
 
   # Change 3: a rolling download pool. Instead of downloading in pairs and waiting
