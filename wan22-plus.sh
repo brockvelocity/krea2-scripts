@@ -2,7 +2,9 @@
 # =============================================================================
 # wan22-plus.sh - self-contained Wan 2.2 image-to-video setup for RunPod.
 #
-# Use as the Wan template's SETUP_SCRIPT_URL. Replaces the AI Rebels wan22.sh
+# Use as the regular Wan template's SETUP_SCRIPT_URL; pair it with Wan22-Stock.json.
+# For Smooth Mix, use wan22-smoothmix.sh in the Smooth Mix template instead.
+# Replaces the AI Rebels wan22.sh
 # (no longer downloads or depends on it) and adds your own extra models.
 #
 # Compared with the original:
@@ -70,10 +72,16 @@ FILES=(
   "$HF/skhaai/airebels/resolve/main/models/wan2.2_i2v_high_ulitmate_pussy_asshole.safetensors|loras"
   "$HF/skhaai/airebels/resolve/main/models/wan2.2_i2v_low_ulitmate_pussy_asshole.safetensors|loras"
   # Your extra LoRAs (Civitai)
-  "https://civitai.red/api/download/models/2714033?fileId=2599688|loras"   # high noise
-  "https://civitai.red/api/download/models/2714048?fileId=2599700|loras"   # low noise
+  "https://civitai.red/api/download/models/2714033?fileId=2599688|loras|wan22-G4GG1NGv6-11epoc-high-i2v-k3nk.safetensors"
+  "https://civitai.red/api/download/models/2714048?fileId=2599700|loras|wan22-G4GG1NGv6-11epoc-low-i2v-k3nk.safetensors"
   #"https://civitai.red/api/download/models/2325788?fileId=2215936|loras|wan22-ultimatedeepthroat-i2v-102epoc-high-k3nk.safetensors"
   #"https://civitai.red/api/download/models/2191446?fileId=2084409|loras|wan22-ultimatedeepthroat-I2V-101epoc-low-k3nk.safetensors"
+  #"https://civitai.red/api/download/models/3112727?fileId=2992919|loras|Wan22_CumV3_high.safetensors"
+  #"https://civitai.red/api/download/models/3112726?fileId=2992976|loras|Wan22_CumV3_low.safetensors"
+  #"https://civitai.red/api/download/models/2553151?fileId=2441563|loras|Wan22_DR34ML4Y_high.safetensors"
+  #"https://civitai.red/api/download/models/2553271?fileId=2441662|loras|Wan22_DR34ML4Y_low.safetensors"
+  # Wan 2.1 Lightx2v rank128 speed LoRA (Smooth Mix uses it; the stock workflow uses the 4-step pair instead)
+  #"$HF/Kijai/WanVideo_comfy/resolve/main/Lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank128_bf16.safetensors|loras"
 )
 
 # =============================================================================
