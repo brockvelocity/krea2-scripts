@@ -73,6 +73,7 @@ CIVITAI_FILES=(
   #"https://civitai.red/api/download/models/2859563?fileId=2744846|loras" #Blowjob animation patched
   "https://civitai.red/api/download/models/3082662?fileId=2961952|loras" #DR34ML4Y
   "https://civitai.red/api/download/models/2849716?fileId=2735885|loras" #Enhancers
+  "https://civitai.red/api/download/models/2767135?fileId=2653360|loras" #Anal Insertion
 )
 is_true "${DOWNLOAD_CIVITAI_LORAS:-true}" || CIVITAI_FILES=()
 
