@@ -15,16 +15,22 @@
 #      them into ComfyUI, so a stopped-then-restarted pod doesn't download again.
 #   4. Creates empty placeholders for files the template always downloads but
 #      these workflows never use, so the template skips them.
-#   5. Adds two workflows to ComfyUI's Workflows sidebar (Sulphur_NVFP4):
-#      text to video and image to video, both with audio.
+#   5. Adds workflows to ComfyUI's Workflows sidebar (Sulphur_NVFP4):
+#      text to video and image to video (both with audio), a refine pass for
+#      finished clips, and subtitle removal (if DOWNLOAD_SUBTITLE_REMOVER is on).
 #   6. Adds extra ComfyUI startup options (default: --disable-pinned-memory).
+#   7. Installs the SeedVR2 node + 3B model and adds a SeedVR2 restore workflow
+#      (sharpens and cleans up finished clips). DOWNLOAD_SEEDVR2=false skips it.
 #
 # RunPod start command:
-#   bash -c "(curl -fsSL <RAW_LINK> || wget -qO- <RAW_LINK>) > /tmp/sulphur-nvfp4.sh; bash /tmp/sulphur-nvfp4.sh; exec /app/startup_unix.sh"
+#   bash -c "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do curl -fsSL <RAW_LINK> -o /tmp/sulphur-nvfp4.sh && break; echo 'Waiting for network to fetch setup script...'; sleep 5; done; bash /tmp/sulphur-nvfp4.sh; exec /app/startup_unix.sh"
+#   (it retries for up to a minute, because the pod's network is sometimes not ready
+#   in the first few seconds)
 #
 # Environment variables (set in the RunPod template). true/false switches:
 #   DOWNLOAD_SULPHUR_DISTIL_NVFP4  default true   distilled checkpoint (needed by the workflows)
 #   DOWNLOAD_SULPHUR_DEV_NVFP4     default false  full dev checkpoint (only for your own dev workflows)
+#   DOWNLOAD_SEEDVR2               default true   SeedVR2 node, 3B model (~7 GB) and restore workflow
 #   DOWNLOAD_CIVITAI_LORAS         default true   the Civitai LoRAs listed below
 #   TORCH_CU130                    default true   upgrade PyTorch to CUDA 13 (see step 2)
 # Other settings:
@@ -62,6 +68,13 @@ fi
 # LTX23_Remove_Subtitles workflow. DOWNLOAD_SUBTITLE_REMOVER=false skips it.
 if is_true "${DOWNLOAD_SUBTITLE_REMOVER:-true}"; then
   HF_FILES+=("joyfox/LTX2.3-ICEdit-Insight|ltx2.3-ic-subtitles-remove-general.safetensors|loras")
+fi
+
+# SeedVR2 (restore/sharpen finished clips) for the SeedVR2_Restore_Video workflow.
+# DOWNLOAD_SEEDVR2=false skips the models, the custom node and the workflow.
+if is_true "${DOWNLOAD_SEEDVR2:-true}"; then
+  HF_FILES+=("numz/SeedVR2_comfyUI|seedvr2_ema_3b_fp16.safetensors|SEEDVR2")
+  HF_FILES+=("numz/SeedVR2_comfyUI|ema_vae_fp16.safetensors|SEEDVR2")
 fi
 
 # -----------------------------------------------------------------------------
@@ -350,12 +363,28 @@ PY
   export UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5
   : > /tmp/torch-cu130.log
   gpu_test() {
+    # PyTorch compiles some GPU routines on the fly (NVRTC). Its helper library
+    # (libnvrtc-builtins) sits in the venv where the loader can't find it, which
+    # breaks e.g. the audio encoder. Link it into a standard library folder.
+    local f
+    while IFS= read -r f; do
+      ln -sf "$f" /usr/lib/x86_64-linux-gnu/ 2>/dev/null
+    done < <(find "$(dirname "$(dirname "$py")")" -name 'libnvrtc-builtins*.so*' 2>/dev/null)
     "$py" - >>/tmp/torch-cu130.log 2>&1 <<'PY'
 import torch
 assert (torch.version.cuda or "").startswith("13"), torch.version.cuda
 a = torch.randn(512, 512, device="cuda")
 torch.cuda.synchronize()
 print("GPU test ok:", torch.__version__, float((a @ a).sum()))
+PY
+  }
+  nvrtc_test() {
+    # A runtime-compiled routine, as used by the audio encoder (refine workflow).
+    "$py" - >>/tmp/torch-cu130.log 2>&1 <<'PY'
+import torch
+c = torch.randn(1024, dtype=torch.complex64, device="cuda").abs()
+torch.cuda.synchronize()
+print("NVRTC test ok:", float(c.sum()))
 PY
   }
   local ok=0
@@ -373,6 +402,7 @@ PY
   if [ "$ok" = 1 ]; then
     local ver; ver="$("$py" -c 'import torch; print(torch.__version__)' 2>/dev/null)"
     log "PyTorch now uses CUDA 13 ($ver) - took $((SECONDS - start))s."
+    nvrtc_test || log "WARNING: PyTorch's runtime compiler (NVRTC) isn't working - video generation is fine, but workflows that read a video's audio (Refine, Remove Subtitles) may fail. Details in /tmp/torch-cu130.log."
     return 0
   fi
 
@@ -2921,8 +2951,8 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
 {
  "id": "5f1c2a90-6b7e-4d3a-9c81-2e4f6a7b8c01",
  "revision": 0,
- "last_node_id": 76,
- "last_link_id": 137,
+ "last_node_id": 78,
+ "last_link_id": 148,
  "nodes": [
   {
    "id": 1,
@@ -3305,12 +3335,12 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
     {
      "name": "positive",
      "type": "CONDITIONING",
-     "link": 79
+     "link": 146
     },
     {
      "name": "negative",
      "type": "CONDITIONING",
-     "link": 80
+     "link": 147
     },
     {
      "name": "latent",
@@ -3336,7 +3366,9 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
     {
      "name": "latent",
      "type": "LATENT",
-     "links": null
+     "links": [
+      148
+     ]
     }
    ],
    "properties": {
@@ -3369,7 +3401,7 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
     {
      "name": "samples",
      "type": "LATENT",
-     "link": 82
+     "link": 148
     },
     {
      "name": "upscale_model",
@@ -3757,7 +3789,7 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
      "name": "latent",
      "type": "LATENT",
      "links": [
-      105
+      141
      ]
     }
    ],
@@ -4015,16 +4047,14 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
      "name": "positive",
      "type": "CONDITIONING",
      "links": [
-      79,
-      123
+      138
      ]
     },
     {
      "name": "negative",
      "type": "CONDITIONING",
      "links": [
-      80,
-      124
+      139
      ]
     }
    ],
@@ -4060,7 +4090,7 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
     {
      "name": "video_latent",
      "type": "LATENT",
-     "link": 105
+     "link": 145
     },
     {
      "name": "audio_latent",
@@ -4179,8 +4209,7 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
      "name": "video_latent",
      "type": "LATENT",
      "links": [
-      81,
-      82
+      81
      ]
     },
     {
@@ -4531,12 +4560,12 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
     {
      "name": "positive",
      "type": "CONDITIONING",
-     "link": 123
+     "link": 143
     },
     {
      "name": "negative",
      "type": "CONDITIONING",
-     "link": 124
+     "link": 144
     }
    ],
    "outputs": [
@@ -4597,7 +4626,8 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
       84,
       85,
       94,
-      135
+      135,
+      140
      ]
     }
    ],
@@ -4817,7 +4847,7 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
    },
    "widgets_values": [
     1024,
-    "NEAREST"
+    "LANCZOS"
    ]
   },
   {
@@ -4900,7 +4930,8 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
      "name": "IMAGE",
      "type": "IMAGE",
      "links": [
-      95
+      95,
+      142
      ]
     }
    ],
@@ -5298,10 +5329,111 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
    "title": "How to use",
    "properties": {},
    "widgets_values": [
-    "## Sulphur 2 image to video (distilled, NVFP4)\n\n1. Load your starting image in **Load Image**. Width and height come from the image (longest side 1024, generated at half size and then upscaled 2x).\n2. Write the prompt. Describe motion, camera and sound; the video has audio.\n3. **Length** is in frames at 24 fps: 121 = 5 s, 241 = 10 s. Keep it 8 times a number, plus 1.\n\nThe Sulphur look and the speed-up are built into the checkpoint, so there are no Sulphur or distill LoRAs. Add your own LoRAs in **Your LoRAs**; they apply to both passes. Every LoRA adds start-up time to the first run."
+    "## Sulphur 2 image to video (distilled, NVFP4)\n\n1. Load your starting image in **Load Image**. The shape comes from the image. The number in **ResizeImageResolution** is a pixel budget, not the longest side: the output has about that number squared in pixels (generated at half size, then upscaled 2x). For a 2:3 portrait, 1024 gives about 832 x 1216 and 1280 gives 1024 x 1536.\n2. Write the prompt. Describe motion, camera and sound; the video has audio.\n3. **Length** is in frames at 24 fps: 121 = 5 s, 241 = 10 s. Keep it 8 times a number, plus 1.\n\nThe Sulphur look and the speed-up are built into the checkpoint, so there are no Sulphur or distill LoRAs. Add your own LoRAs in **Your LoRAs**; they apply to both passes. Every LoRA adds start-up time to the first run."
    ],
    "color": "#432",
    "bgcolor": "#653"
+  },
+  {
+   "id": 77,
+   "type": "LTXVAddGuide",
+   "pos": [
+    2710,
+    330
+   ],
+   "size": [
+    300,
+    170
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "title": "Re-anchor face (Ctrl+B to turn off)",
+   "color": "#322",
+   "bgcolor": "#533",
+   "inputs": [
+    {
+     "name": "positive",
+     "type": "CONDITIONING",
+     "link": 138
+    },
+    {
+     "name": "negative",
+     "type": "CONDITIONING",
+     "link": 139
+    },
+    {
+     "name": "vae",
+     "type": "VAE",
+     "link": 140
+    },
+    {
+     "name": "latent",
+     "type": "LATENT",
+     "link": 141
+    },
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "link": 142
+    }
+   ],
+   "outputs": [
+    {
+     "name": "positive",
+     "type": "CONDITIONING",
+     "links": [
+      143,
+      146
+     ]
+    },
+    {
+     "name": "negative",
+     "type": "CONDITIONING",
+     "links": [
+      144,
+      147
+     ]
+    },
+    {
+     "name": "latent",
+     "type": "LATENT",
+     "links": [
+      145
+     ]
+    }
+   ],
+   "widgets_values": [
+    -1,
+    0.4
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LTXVAddGuide"
+   }
+  },
+  {
+   "id": 78,
+   "type": "MarkdownNote",
+   "pos": [
+    2710,
+    540
+   ],
+   "size": [
+    300,
+    260
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "title": "Re-anchor face",
+   "inputs": [],
+   "outputs": [],
+   "widgets_values": [
+    "**Re-anchor face** shows the model your starting image again at the end of the clip, so the face can't wander far from it.\n\n- **strength**: 0.3 = gentle, 0.4 = default, 0.6 = strong. Too strong and the clip drifts back toward the starting pose at the end.\n- **frame_idx**: -1 = last frame. Use e.g. 64 to anchor in the middle of a 121-frame clip.\n- Off: select the red node and press **Ctrl+B** (Cmd+B on Mac)."
+   ],
+   "properties": {}
   }
  ],
  "links": [
@@ -5378,35 +5510,11 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
    "LATENT"
   ],
   [
-   79,
-   31,
-   0,
-   10,
-   0,
-   "CONDITIONING"
-  ],
-  [
-   80,
-   31,
-   1,
-   10,
-   1,
-   "CONDITIONING"
-  ],
-  [
    81,
    35,
    0,
    10,
    2,
-   "LATENT"
-  ],
-  [
-   82,
-   35,
-   0,
-   13,
-   0,
    "LATENT"
   ],
   [
@@ -5586,14 +5694,6 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
    "CONDITIONING"
   ],
   [
-   105,
-   22,
-   0,
-   32,
-   0,
-   "LATENT"
-  ],
-  [
    106,
    33,
    0,
@@ -5722,22 +5822,6 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
    "CLIP"
   ],
   [
-   123,
-   31,
-   0,
-   42,
-   1,
-   "CONDITIONING"
-  ],
-  [
-   124,
-   31,
-   1,
-   42,
-   2,
-   "CONDITIONING"
-  ],
-  [
    125,
    38,
    0,
@@ -5824,6 +5908,94 @@ cat > "$APP_WORKFLOWS/sulphur_nvfp4_i2v.json" <<'WORKFLOW_EOF_1'
    75,
    0,
    "MODEL"
+  ],
+  [
+   138,
+   31,
+   0,
+   77,
+   0,
+   "CONDITIONING"
+  ],
+  [
+   139,
+   31,
+   1,
+   77,
+   1,
+   "CONDITIONING"
+  ],
+  [
+   140,
+   44,
+   2,
+   77,
+   2,
+   "VAE"
+  ],
+  [
+   141,
+   22,
+   0,
+   77,
+   3,
+   "LATENT"
+  ],
+  [
+   142,
+   70,
+   0,
+   77,
+   4,
+   "IMAGE"
+  ],
+  [
+   143,
+   77,
+   0,
+   42,
+   1,
+   "CONDITIONING"
+  ],
+  [
+   144,
+   77,
+   1,
+   42,
+   2,
+   "CONDITIONING"
+  ],
+  [
+   145,
+   77,
+   2,
+   32,
+   0,
+   "LATENT"
+  ],
+  [
+   146,
+   77,
+   0,
+   10,
+   0,
+   "CONDITIONING"
+  ],
+  [
+   147,
+   77,
+   1,
+   10,
+   1,
+   "CONDITIONING"
+  ],
+  [
+   148,
+   10,
+   2,
+   13,
+   0,
+   "LATENT"
   ]
  ],
  "groups": [],
@@ -11481,6 +11653,3313 @@ cat > "$APP_WORKFLOWS/LTX23_Remove_Subtitles.json" <<'WORKFLOW_EOF_2'
 }
 WORKFLOW_EOF_2
 fi
+
+# Refine pass for finished clips (uses only the models above).
+if [ ! -f "$APP_WORKFLOWS/LTX23_Refine_Video.json" ]; then
+cat > "$APP_WORKFLOWS/LTX23_Refine_Video.json" <<'WORKFLOW_EOF_3'
+{
+ "id": "51bb16fd-2a26-45a2-88c6-1ac3cca2e1fd",
+ "revision": 0,
+ "last_node_id": 34,
+ "last_link_id": 49,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadVideo",
+   "pos": [
+    0,
+    0
+   ],
+   "size": [
+    380,
+    520
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      1
+     ]
+    }
+   ],
+   "widgets_values": [
+    "your_video.mp4",
+    "image"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LoadVideo"
+   },
+   "title": "Load Video (your LTX clip)"
+  },
+  {
+   "id": 2,
+   "type": "GetVideoComponents",
+   "pos": [
+    420,
+    0
+   ],
+   "size": [
+    230,
+    90
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 1
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": [
+      2,
+      9
+     ]
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "links": [
+      25,
+      41,
+      47
+     ]
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "links": [
+      22,
+      42,
+      48
+     ]
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "GetVideoComponents"
+   }
+  },
+  {
+   "id": 3,
+   "type": "GetImageSizeAndCount",
+   "pos": [
+    420,
+    140
+   ],
+   "size": [
+    230,
+    110
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "link": 2
+    }
+   ],
+   "outputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "links": []
+    },
+    {
+     "name": "width",
+     "type": "INT",
+     "links": [
+      3,
+      6
+     ]
+    },
+    {
+     "name": "height",
+     "type": "INT",
+     "links": [
+      4,
+      7
+     ]
+    },
+    {
+     "name": "count",
+     "type": "INT",
+     "links": []
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfyui-kjnodes",
+    "ver": "d0d61754bf7fa57f2abb4714cdf79058f5862a55",
+    "Node name for S&R": "GetImageSizeAndCount"
+   },
+   "title": "Source size"
+  },
+  {
+   "id": 4,
+   "type": "PrimitiveInt",
+   "pos": [
+    420,
+    300
+   ],
+   "size": [
+    300,
+    82
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "INT",
+     "type": "INT",
+     "links": [
+      5,
+      8
+     ]
+    }
+   ],
+   "widgets_values": [
+    1536,
+    "fixed"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "PrimitiveInt"
+   },
+   "title": "Long side (your video's larger dimension, e.g. 1536)",
+   "color": "#322",
+   "bgcolor": "#533"
+  },
+  {
+   "id": 5,
+   "type": "ComfyMathExpression",
+   "pos": [
+    760,
+    140
+   ],
+   "size": [
+    300,
+    120
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "values.a",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 3,
+     "label": "a"
+    },
+    {
+     "name": "values.b",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 4,
+     "shape": 7,
+     "label": "b"
+    },
+    {
+     "name": "values.c",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 5,
+     "shape": 7,
+     "label": "c"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "FLOAT",
+     "type": "FLOAT",
+     "links": []
+    },
+    {
+     "name": "INT",
+     "type": "INT",
+     "links": [
+      10
+     ]
+    },
+    {
+     "name": "BOOL",
+     "type": "BOOLEAN",
+     "links": []
+    }
+   ],
+   "widgets_values": [
+    "round(a * c / max(a, b) / 32) * 32"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "ComfyMathExpression"
+   },
+   "title": "Width"
+  },
+  {
+   "id": 6,
+   "type": "ComfyMathExpression",
+   "pos": [
+    760,
+    300
+   ],
+   "size": [
+    300,
+    120
+   ],
+   "flags": {},
+   "order": 5,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "values.a",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 6,
+     "label": "a"
+    },
+    {
+     "name": "values.b",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 7,
+     "shape": 7,
+     "label": "b"
+    },
+    {
+     "name": "values.c",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 8,
+     "shape": 7,
+     "label": "c"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "FLOAT",
+     "type": "FLOAT",
+     "links": []
+    },
+    {
+     "name": "INT",
+     "type": "INT",
+     "links": [
+      11
+     ]
+    },
+    {
+     "name": "BOOL",
+     "type": "BOOLEAN",
+     "links": []
+    }
+   ],
+   "widgets_values": [
+    "round(b * c / max(a, b) / 32) * 32"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "ComfyMathExpression"
+   },
+   "title": "Height"
+  },
+  {
+   "id": 7,
+   "type": "ImageResizeKJv2",
+   "pos": [
+    1100,
+    0
+   ],
+   "size": [
+    300,
+    260
+   ],
+   "flags": {},
+   "order": 6,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "link": 9
+    },
+    {
+     "name": "mask",
+     "type": "MASK",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "width",
+     "type": "INT",
+     "link": 10,
+     "widget": {
+      "name": "width"
+     }
+    },
+    {
+     "name": "height",
+     "type": "INT",
+     "link": 11,
+     "widget": {
+      "name": "height"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      12
+     ]
+    },
+    {
+     "name": "width",
+     "type": "INT",
+     "links": []
+    },
+    {
+     "name": "height",
+     "type": "INT",
+     "links": []
+    },
+    {
+     "name": "mask",
+     "type": "MASK",
+     "links": []
+    }
+   ],
+   "widgets_values": [
+    1280,
+    720,
+    "lanczos",
+    "stretch",
+    "0, 0, 0",
+    "center",
+    32,
+    "cpu"
+   ],
+   "properties": {
+    "cnr_id": "comfyui-kjnodes",
+    "ver": "d0d61754bf7fa57f2abb4714cdf79058f5862a55",
+    "Node name for S&R": "ImageResizeKJv2"
+   },
+   "title": "Resize (size from Long side)"
+  },
+  {
+   "id": 8,
+   "type": "GetImageSizeAndCount",
+   "pos": [
+    1100,
+    300
+   ],
+   "size": [
+    230,
+    110
+   ],
+   "flags": {},
+   "order": 7,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "link": 12
+    }
+   ],
+   "outputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "links": [
+      14
+     ]
+    },
+    {
+     "name": "width",
+     "type": "INT",
+     "links": []
+    },
+    {
+     "name": "height",
+     "type": "INT",
+     "links": []
+    },
+    {
+     "name": "count",
+     "type": "INT",
+     "links": [
+      13
+     ]
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfyui-kjnodes",
+    "ver": "d0d61754bf7fa57f2abb4714cdf79058f5862a55",
+    "Node name for S&R": "GetImageSizeAndCount"
+   },
+   "title": "Frame count"
+  },
+  {
+   "id": 9,
+   "type": "ComfyMathExpression",
+   "pos": [
+    1100,
+    450
+   ],
+   "size": [
+    300,
+    100
+   ],
+   "flags": {},
+   "order": 8,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "values.a",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 13,
+     "label": "a"
+    },
+    {
+     "name": "values.b",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": null,
+     "shape": 7,
+     "label": "b"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "FLOAT",
+     "type": "FLOAT",
+     "links": []
+    },
+    {
+     "name": "INT",
+     "type": "INT",
+     "links": [
+      15
+     ]
+    },
+    {
+     "name": "BOOL",
+     "type": "BOOLEAN",
+     "links": []
+    }
+   ],
+   "widgets_values": [
+    "(int((a - 1) / 8)) * 8 + 1"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "ComfyMathExpression"
+   },
+   "title": "Frames (8n+1)"
+  },
+  {
+   "id": 10,
+   "type": "ImageFromBatch",
+   "pos": [
+    1440,
+    300
+   ],
+   "size": [
+    270,
+    82
+   ],
+   "flags": {},
+   "order": 9,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "link": 14
+    },
+    {
+     "name": "batch_index",
+     "type": "INT",
+     "link": null,
+     "widget": {
+      "name": "batch_index"
+     }
+    },
+    {
+     "name": "length",
+     "type": "INT",
+     "link": 15,
+     "widget": {
+      "name": "length"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      23,
+      44
+     ]
+    }
+   ],
+   "widgets_values": [
+    0,
+    121
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "ImageFromBatch"
+   },
+   "title": "Trim to 8n+1 frames"
+  },
+  {
+   "id": 11,
+   "type": "CheckpointLoaderSimple",
+   "pos": [
+    0,
+    600
+   ],
+   "size": [
+    380,
+    100
+   ],
+   "flags": {},
+   "order": 10,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "MODEL",
+     "type": "MODEL",
+     "links": [
+      16
+     ]
+    },
+    {
+     "name": "CLIP",
+     "type": "CLIP",
+     "links": []
+    },
+    {
+     "name": "VAE",
+     "type": "VAE",
+     "links": [
+      24,
+      38
+     ]
+    }
+   ],
+   "widgets_values": [
+    "sulphur_distil_nvfp4.safetensors"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "CheckpointLoaderSimple"
+   }
+  },
+  {
+   "id": 12,
+   "type": "Power Lora Loader (rgthree)",
+   "pos": [
+    420,
+    600
+   ],
+   "size": [
+    380,
+    150
+   ],
+   "flags": {},
+   "order": 11,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "model",
+     "type": "MODEL",
+     "link": 16,
+     "dir": 3
+    },
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": null,
+     "dir": 3
+    }
+   ],
+   "outputs": [
+    {
+     "name": "MODEL",
+     "type": "MODEL",
+     "links": [
+      29
+     ],
+     "dir": 4,
+     "shape": 3
+    },
+    {
+     "name": "CLIP",
+     "type": "CLIP",
+     "links": [],
+     "dir": 4,
+     "shape": 3
+    }
+   ],
+   "widgets_values": [
+    {},
+    {
+     "type": "PowerLoraLoaderHeaderWidget"
+    },
+    {},
+    ""
+   ],
+   "properties": {
+    "aux_id": "rgthree/rgthree-comfy",
+    "Show Strengths": "Single Strength",
+    "Match": "",
+    "Node name for S&R": "Power Lora Loader (rgthree)"
+   },
+   "title": "Your LoRAs (optional, click + Add Lora)"
+  },
+  {
+   "id": 13,
+   "type": "LTXAVTextEncoderLoader",
+   "pos": [
+    0,
+    750
+   ],
+   "size": [
+    380,
+    106
+   ],
+   "flags": {},
+   "order": 12,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "CLIP",
+     "type": "CLIP",
+     "links": [
+      17,
+      19
+     ]
+    }
+   ],
+   "widgets_values": [
+    "gemma_3_12B_it_fp4_mixed.safetensors",
+    "sulphur_distil_nvfp4.safetensors",
+    "default"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LTXAVTextEncoderLoader"
+   }
+  },
+  {
+   "id": 14,
+   "type": "LTXVAudioVAELoader",
+   "pos": [
+    0,
+    900
+   ],
+   "size": [
+    380,
+    60
+   ],
+   "flags": {},
+   "order": 13,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "Audio VAE",
+     "type": "VAE",
+     "links": [
+      26
+     ]
+    }
+   ],
+   "widgets_values": [
+    "sulphur_distil_nvfp4.safetensors"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LTXVAudioVAELoader"
+   }
+  },
+  {
+   "id": 15,
+   "type": "PrimitiveStringMultiline",
+   "pos": [
+    420,
+    800
+   ],
+   "size": [
+    420,
+    200
+   ],
+   "flags": {},
+   "order": 14,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "STRING",
+     "type": "STRING",
+     "links": [
+      18
+     ]
+    }
+   ],
+   "widgets_values": [
+    "Paste the prompt you used for this clip here. Sharp focus, crisp detailed eyes, clear stable faces, natural skin texture, high quality video."
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "PrimitiveStringMultiline"
+   },
+   "title": "Prompt (describe the clip)",
+   "color": "#322",
+   "bgcolor": "#533"
+  },
+  {
+   "id": 16,
+   "type": "CLIPTextEncode",
+   "pos": [
+    880,
+    800
+   ],
+   "size": [
+    300,
+    90
+   ],
+   "flags": {},
+   "order": 15,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": 17
+    },
+    {
+     "name": "text",
+     "type": "STRING",
+     "link": 18,
+     "widget": {
+      "name": "text"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "CONDITIONING",
+     "type": "CONDITIONING",
+     "links": [
+      20
+     ]
+    }
+   ],
+   "widgets_values": [
+    ""
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "CLIPTextEncode"
+   }
+  },
+  {
+   "id": 17,
+   "type": "CLIPTextEncode",
+   "pos": [
+    880,
+    930
+   ],
+   "size": [
+    300,
+    120
+   ],
+   "flags": {},
+   "order": 16,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": 19
+    }
+   ],
+   "outputs": [
+    {
+     "name": "CONDITIONING",
+     "type": "CONDITIONING",
+     "links": [
+      21
+     ]
+    }
+   ],
+   "widgets_values": [
+    "pc game, console game, video game, cartoon, childish, ugly"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "CLIPTextEncode"
+   },
+   "title": "Negative (no effect at CFG 1)"
+  },
+  {
+   "id": 18,
+   "type": "LTXVConditioning",
+   "pos": [
+    1220,
+    800
+   ],
+   "size": [
+    260,
+    80
+   ],
+   "flags": {},
+   "order": 17,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "positive",
+     "type": "CONDITIONING",
+     "link": 20
+    },
+    {
+     "name": "negative",
+     "type": "CONDITIONING",
+     "link": 21
+    },
+    {
+     "name": "frame_rate",
+     "type": "FLOAT",
+     "link": 22,
+     "widget": {
+      "name": "frame_rate"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "positive",
+     "type": "CONDITIONING",
+     "links": [
+      30
+     ]
+    },
+    {
+     "name": "negative",
+     "type": "CONDITIONING",
+     "links": [
+      31
+     ]
+    }
+   ],
+   "widgets_values": [
+    24
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LTXVConditioning"
+   }
+  },
+  {
+   "id": 19,
+   "type": "VAEEncodeTiled",
+   "pos": [
+    1760,
+    300
+   ],
+   "size": [
+    270,
+    150
+   ],
+   "flags": {},
+   "order": 18,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "pixels",
+     "type": "IMAGE",
+     "link": 23
+    },
+    {
+     "name": "vae",
+     "type": "VAE",
+     "link": 24
+    }
+   ],
+   "outputs": [
+    {
+     "name": "LATENT",
+     "type": "LATENT",
+     "links": [
+      27
+     ]
+    }
+   ],
+   "widgets_values": [
+    512,
+    64,
+    64,
+    8
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "VAEEncodeTiled"
+   },
+   "title": "Encode video"
+  },
+  {
+   "id": 20,
+   "type": "LTXVAudioVAEEncode",
+   "pos": [
+    1760,
+    500
+   ],
+   "size": [
+    270,
+    50
+   ],
+   "flags": {},
+   "order": 19,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 25
+    },
+    {
+     "name": "audio_vae",
+     "type": "VAE",
+     "link": 26,
+     "label": "Audio VAE"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "Audio Latent",
+     "type": "LATENT",
+     "links": [
+      28
+     ]
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LTXVAudioVAEEncode"
+   }
+  },
+  {
+   "id": 21,
+   "type": "LTXVConcatAVLatent",
+   "pos": [
+    2070,
+    400
+   ],
+   "size": [
+    230,
+    50
+   ],
+   "flags": {},
+   "order": 20,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video_latent",
+     "type": "LATENT",
+     "link": 27
+    },
+    {
+     "name": "audio_latent",
+     "type": "LATENT",
+     "link": 28
+    }
+   ],
+   "outputs": [
+    {
+     "name": "latent",
+     "type": "LATENT",
+     "links": [
+      36
+     ]
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LTXVConcatAVLatent"
+   }
+  },
+  {
+   "id": 22,
+   "type": "RandomNoise",
+   "pos": [
+    1760,
+    620
+   ],
+   "size": [
+    270,
+    82
+   ],
+   "flags": {},
+   "order": 21,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "NOISE",
+     "type": "NOISE",
+     "links": [
+      32
+     ]
+    }
+   ],
+   "widgets_values": [
+    42,
+    "fixed"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "RandomNoise"
+   },
+   "title": "Seed"
+  },
+  {
+   "id": 23,
+   "type": "KSamplerSelect",
+   "pos": [
+    1760,
+    740
+   ],
+   "size": [
+    270,
+    60
+   ],
+   "flags": {},
+   "order": 22,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "SAMPLER",
+     "type": "SAMPLER",
+     "links": [
+      34
+     ]
+    }
+   ],
+   "widgets_values": [
+    "euler"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "KSamplerSelect"
+   }
+  },
+  {
+   "id": 24,
+   "type": "ManualSigmas",
+   "pos": [
+    1760,
+    840
+   ],
+   "size": [
+    380,
+    60
+   ],
+   "flags": {},
+   "order": 23,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "SIGMAS",
+     "type": "SIGMAS",
+     "links": [
+      35
+     ]
+    }
+   ],
+   "widgets_values": [
+    "0.45, 0.3, 0.15, 0.0"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "ManualSigmas"
+   },
+   "title": "Refine strength (first number = how much it redraws)",
+   "color": "#322",
+   "bgcolor": "#533"
+  },
+  {
+   "id": 25,
+   "type": "CFGGuider",
+   "pos": [
+    1760,
+    960
+   ],
+   "size": [
+    270,
+    100
+   ],
+   "flags": {},
+   "order": 24,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "model",
+     "type": "MODEL",
+     "link": 29
+    },
+    {
+     "name": "positive",
+     "type": "CONDITIONING",
+     "link": 30
+    },
+    {
+     "name": "negative",
+     "type": "CONDITIONING",
+     "link": 31
+    }
+   ],
+   "outputs": [
+    {
+     "name": "GUIDER",
+     "type": "GUIDER",
+     "links": [
+      33
+     ]
+    }
+   ],
+   "widgets_values": [
+    1
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "CFGGuider"
+   }
+  },
+  {
+   "id": 26,
+   "type": "SamplerCustomAdvanced",
+   "pos": [
+    2340,
+    400
+   ],
+   "size": [
+    270,
+    130
+   ],
+   "flags": {},
+   "order": 25,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "noise",
+     "type": "NOISE",
+     "link": 32
+    },
+    {
+     "name": "guider",
+     "type": "GUIDER",
+     "link": 33
+    },
+    {
+     "name": "sampler",
+     "type": "SAMPLER",
+     "link": 34
+    },
+    {
+     "name": "sigmas",
+     "type": "SIGMAS",
+     "link": 35
+    },
+    {
+     "name": "latent_image",
+     "type": "LATENT",
+     "link": 36
+    }
+   ],
+   "outputs": [
+    {
+     "name": "output",
+     "type": "LATENT",
+     "links": [
+      37
+     ]
+    },
+    {
+     "name": "denoised_output",
+     "type": "LATENT",
+     "links": []
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "SamplerCustomAdvanced"
+   }
+  },
+  {
+   "id": 27,
+   "type": "LTXVSeparateAVLatent",
+   "pos": [
+    2650,
+    400
+   ],
+   "size": [
+    240,
+    50
+   ],
+   "flags": {},
+   "order": 26,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "av_latent",
+     "type": "LATENT",
+     "link": 37
+    }
+   ],
+   "outputs": [
+    {
+     "name": "video_latent",
+     "type": "LATENT",
+     "links": [
+      39
+     ]
+    },
+    {
+     "name": "audio_latent",
+     "type": "LATENT",
+     "links": []
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LTXVSeparateAVLatent"
+   }
+  },
+  {
+   "id": 28,
+   "type": "LTXVTiledVAEDecode",
+   "pos": [
+    2650,
+    500
+   ],
+   "size": [
+    270,
+    180
+   ],
+   "flags": {},
+   "order": 27,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "vae",
+     "type": "VAE",
+     "link": 38
+    },
+    {
+     "name": "latents",
+     "type": "LATENT",
+     "link": 39
+    }
+   ],
+   "outputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "links": [
+      40,
+      45
+     ]
+    }
+   ],
+   "widgets_values": [
+    2,
+    2,
+    6,
+    false,
+    "auto",
+    "auto"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LTXVTiledVAEDecode"
+   }
+  },
+  {
+   "id": 29,
+   "type": "CreateVideo",
+   "pos": [
+    2960,
+    300
+   ],
+   "size": [
+    240,
+    80
+   ],
+   "flags": {},
+   "order": 28,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 40
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 41,
+     "shape": 7
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 42,
+     "widget": {
+      "name": "fps"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      43
+     ]
+    }
+   ],
+   "widgets_values": [
+    24
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "CreateVideo"
+   }
+  },
+  {
+   "id": 30,
+   "type": "SaveVideo",
+   "pos": [
+    3240,
+    0
+   ],
+   "size": [
+    420,
+    560
+   ],
+   "flags": {},
+   "order": 29,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 43
+    }
+   ],
+   "outputs": [],
+   "widgets_values": [
+    "video/Refined",
+    "auto",
+    "auto"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "SaveVideo"
+   },
+   "title": "Refined video"
+  },
+  {
+   "id": 31,
+   "type": "ImageStitch",
+   "pos": [
+    2960,
+    600
+   ],
+   "size": [
+    270,
+    150
+   ],
+   "flags": {},
+   "order": 30,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image1",
+     "type": "IMAGE",
+     "link": 44
+    },
+    {
+     "name": "image2",
+     "type": "IMAGE",
+     "link": 45,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      46
+     ]
+    }
+   ],
+   "widgets_values": [
+    "right",
+    false,
+    0,
+    "white"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "ImageStitch"
+   },
+   "title": "Side by side (before | after)"
+  },
+  {
+   "id": 32,
+   "type": "CreateVideo",
+   "pos": [
+    2960,
+    800
+   ],
+   "size": [
+    240,
+    80
+   ],
+   "flags": {},
+   "order": 31,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 46
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 47,
+     "shape": 7
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 48,
+     "widget": {
+      "name": "fps"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      49
+     ]
+    }
+   ],
+   "widgets_values": [
+    24
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "CreateVideo"
+   }
+  },
+  {
+   "id": 33,
+   "type": "SaveVideo",
+   "pos": [
+    3700,
+    0
+   ],
+   "size": [
+    600,
+    560
+   ],
+   "flags": {},
+   "order": 32,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 49
+    }
+   ],
+   "outputs": [],
+   "widgets_values": [
+    "video/Refined_compare",
+    "auto",
+    "auto"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "SaveVideo"
+   },
+   "title": "Before | after comparison"
+  },
+  {
+   "id": 34,
+   "type": "MarkdownNote",
+   "pos": [
+    0,
+    -560
+   ],
+   "size": [
+    560,
+    520
+   ],
+   "flags": {},
+   "order": 33,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [],
+   "widgets_values": [
+    "## Refine an LTX video (Sulphur, same resolution)\n\nRedraws fine detail (eyes, faces, textures) in a finished clip without changing what happens in it. The audio is copied from your original.\n\n1. **Load Video**: upload the clip.\n2. **Long side** (red): set it to the larger number of your clip's resolution (1536 for a 1024 x 1536 clip). The shape comes from the video.\n3. **Prompt** (red): paste the prompt you made the clip with. It tells the model what it is looking at.\n4. Queue. You get the refined video and a before | after comparison in `output/video`.\n\n**Refine strength** (red) is the main control. The first number is how much gets redrawn:\n- `0.3, 0.15, 0.0`: light. Sharpens, barely changes anything.\n- `0.45, 0.3, 0.15, 0.0`: default.\n- `0.6, 0.42, 0.25, 0.0`: strong. Fixes worse damage, but faces and details may start to change.\n\nThe seed is fixed so you can compare strengths fairly. Change it if one result has a glitch.\n**LoRAs** are optional; a detail/enhancer LoRA can help. Clips must have audio.\nOut of memory: lower Long side, or raise the tile numbers in **LTXV Tiled VAE Decode**."
+   ],
+   "properties": {
+    "Node name for S&R": "MarkdownNote"
+   },
+   "title": "How to use"
+  }
+ ],
+ "links": [
+  [
+   1,
+   1,
+   0,
+   2,
+   0,
+   "VIDEO"
+  ],
+  [
+   2,
+   2,
+   0,
+   3,
+   0,
+   "IMAGE"
+  ],
+  [
+   3,
+   3,
+   1,
+   5,
+   0,
+   "INT"
+  ],
+  [
+   4,
+   3,
+   2,
+   5,
+   1,
+   "INT"
+  ],
+  [
+   5,
+   4,
+   0,
+   5,
+   2,
+   "INT"
+  ],
+  [
+   6,
+   3,
+   1,
+   6,
+   0,
+   "INT"
+  ],
+  [
+   7,
+   3,
+   2,
+   6,
+   1,
+   "INT"
+  ],
+  [
+   8,
+   4,
+   0,
+   6,
+   2,
+   "INT"
+  ],
+  [
+   9,
+   2,
+   0,
+   7,
+   0,
+   "IMAGE"
+  ],
+  [
+   10,
+   5,
+   1,
+   7,
+   2,
+   "INT"
+  ],
+  [
+   11,
+   6,
+   1,
+   7,
+   3,
+   "INT"
+  ],
+  [
+   12,
+   7,
+   0,
+   8,
+   0,
+   "IMAGE"
+  ],
+  [
+   13,
+   8,
+   3,
+   9,
+   0,
+   "INT"
+  ],
+  [
+   14,
+   8,
+   0,
+   10,
+   0,
+   "IMAGE"
+  ],
+  [
+   15,
+   9,
+   1,
+   10,
+   2,
+   "INT"
+  ],
+  [
+   16,
+   11,
+   0,
+   12,
+   0,
+   "MODEL"
+  ],
+  [
+   17,
+   13,
+   0,
+   16,
+   0,
+   "CLIP"
+  ],
+  [
+   18,
+   15,
+   0,
+   16,
+   1,
+   "STRING"
+  ],
+  [
+   19,
+   13,
+   0,
+   17,
+   0,
+   "CLIP"
+  ],
+  [
+   20,
+   16,
+   0,
+   18,
+   0,
+   "CONDITIONING"
+  ],
+  [
+   21,
+   17,
+   0,
+   18,
+   1,
+   "CONDITIONING"
+  ],
+  [
+   22,
+   2,
+   2,
+   18,
+   2,
+   "FLOAT"
+  ],
+  [
+   23,
+   10,
+   0,
+   19,
+   0,
+   "IMAGE"
+  ],
+  [
+   24,
+   11,
+   2,
+   19,
+   1,
+   "VAE"
+  ],
+  [
+   25,
+   2,
+   1,
+   20,
+   0,
+   "AUDIO"
+  ],
+  [
+   26,
+   14,
+   0,
+   20,
+   1,
+   "VAE"
+  ],
+  [
+   27,
+   19,
+   0,
+   21,
+   0,
+   "LATENT"
+  ],
+  [
+   28,
+   20,
+   0,
+   21,
+   1,
+   "LATENT"
+  ],
+  [
+   29,
+   12,
+   0,
+   25,
+   0,
+   "MODEL"
+  ],
+  [
+   30,
+   18,
+   0,
+   25,
+   1,
+   "CONDITIONING"
+  ],
+  [
+   31,
+   18,
+   1,
+   25,
+   2,
+   "CONDITIONING"
+  ],
+  [
+   32,
+   22,
+   0,
+   26,
+   0,
+   "NOISE"
+  ],
+  [
+   33,
+   25,
+   0,
+   26,
+   1,
+   "GUIDER"
+  ],
+  [
+   34,
+   23,
+   0,
+   26,
+   2,
+   "SAMPLER"
+  ],
+  [
+   35,
+   24,
+   0,
+   26,
+   3,
+   "SIGMAS"
+  ],
+  [
+   36,
+   21,
+   0,
+   26,
+   4,
+   "LATENT"
+  ],
+  [
+   37,
+   26,
+   0,
+   27,
+   0,
+   "LATENT"
+  ],
+  [
+   38,
+   11,
+   2,
+   28,
+   0,
+   "VAE"
+  ],
+  [
+   39,
+   27,
+   0,
+   28,
+   1,
+   "LATENT"
+  ],
+  [
+   40,
+   28,
+   0,
+   29,
+   0,
+   "IMAGE"
+  ],
+  [
+   41,
+   2,
+   1,
+   29,
+   1,
+   "AUDIO"
+  ],
+  [
+   42,
+   2,
+   2,
+   29,
+   2,
+   "FLOAT"
+  ],
+  [
+   43,
+   29,
+   0,
+   30,
+   0,
+   "VIDEO"
+  ],
+  [
+   44,
+   10,
+   0,
+   31,
+   0,
+   "IMAGE"
+  ],
+  [
+   45,
+   28,
+   0,
+   31,
+   1,
+   "IMAGE"
+  ],
+  [
+   46,
+   31,
+   0,
+   32,
+   0,
+   "IMAGE"
+  ],
+  [
+   47,
+   2,
+   1,
+   32,
+   1,
+   "AUDIO"
+  ],
+  [
+   48,
+   2,
+   2,
+   32,
+   2,
+   "FLOAT"
+  ],
+  [
+   49,
+   32,
+   0,
+   33,
+   0,
+   "VIDEO"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {
+  "ds": {
+   "scale": 0.55,
+   "offset": [
+    100,
+    700
+   ]
+  },
+  "frontendVersion": "1.42.8"
+ },
+ "version": 0.4
+}
+WORKFLOW_EOF_3
+fi
+
+# SeedVR2 restore workflow (needs the SeedVR2 node and models above).
+if is_true "${DOWNLOAD_SEEDVR2:-true}" && [ ! -f "$APP_WORKFLOWS/SeedVR2_Restore_Video.json" ]; then
+cat > "$APP_WORKFLOWS/SeedVR2_Restore_Video.json" <<'WORKFLOW_EOF_4'
+{
+ "id": "43584161-fa2a-460f-ae4a-6c89c3d9e5e5",
+ "revision": 0,
+ "last_node_id": 16,
+ "last_link_id": 23,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadVideo",
+   "pos": [
+    0,
+    0
+   ],
+   "size": [
+    380,
+    520
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      1
+     ]
+    }
+   ],
+   "widgets_values": [
+    "your_video.mp4",
+    "image"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "LoadVideo"
+   },
+   "title": "Load Video (your clip)"
+  },
+  {
+   "id": 2,
+   "type": "GetVideoComponents",
+   "pos": [
+    420,
+    0
+   ],
+   "size": [
+    230,
+    90
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 1
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": [
+      2,
+      6,
+      15
+     ]
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "links": [
+      11,
+      21
+     ]
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "links": [
+      12,
+      22
+     ]
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "GetVideoComponents"
+   }
+  },
+  {
+   "id": 3,
+   "type": "GetImageSizeAndCount",
+   "pos": [
+    420,
+    140
+   ],
+   "size": [
+    230,
+    110
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "link": 2
+    }
+   ],
+   "outputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "links": []
+    },
+    {
+     "name": "width",
+     "type": "INT",
+     "links": [
+      3
+     ]
+    },
+    {
+     "name": "height",
+     "type": "INT",
+     "links": [
+      4
+     ]
+    },
+    {
+     "name": "count",
+     "type": "INT",
+     "links": []
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfyui-kjnodes",
+    "ver": "d0d61754bf7fa57f2abb4714cdf79058f5862a55",
+    "Node name for S&R": "GetImageSizeAndCount"
+   },
+   "title": "Source size"
+  },
+  {
+   "id": 4,
+   "type": "PrimitiveFloat",
+   "pos": [
+    420,
+    300
+   ],
+   "size": [
+    300,
+    60
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "FLOAT",
+     "type": "FLOAT",
+     "links": [
+      5
+     ]
+    }
+   ],
+   "widgets_values": [
+    1.0
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "PrimitiveFloat"
+   },
+   "title": "Scale (1.0 = same size, 2.0 = double)",
+   "color": "#322",
+   "bgcolor": "#533"
+  },
+  {
+   "id": 5,
+   "type": "ComfyMathExpression",
+   "pos": [
+    760,
+    140
+   ],
+   "size": [
+    300,
+    120
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "values.a",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 3,
+     "label": "a"
+    },
+    {
+     "name": "values.b",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 4,
+     "shape": 7,
+     "label": "b"
+    },
+    {
+     "name": "values.c",
+     "type": "FLOAT,INT,BOOLEAN",
+     "link": 5,
+     "shape": 7,
+     "label": "c"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "FLOAT",
+     "type": "FLOAT",
+     "links": []
+    },
+    {
+     "name": "INT",
+     "type": "INT",
+     "links": [
+      9
+     ]
+    },
+    {
+     "name": "BOOL",
+     "type": "BOOLEAN",
+     "links": []
+    }
+   ],
+   "widgets_values": [
+    "round(min(a, b) * c / 2) * 2"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "ComfyMathExpression"
+   },
+   "title": "Short side x scale"
+  },
+  {
+   "id": 6,
+   "type": "SeedVR2LoadDiTModel",
+   "pos": [
+    0,
+    600
+   ],
+   "size": [
+    380,
+    230
+   ],
+   "flags": {},
+   "order": 5,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "torch_compile_args",
+     "shape": 7,
+     "type": "TORCH_COMPILE_ARGS",
+     "link": null
+    },
+    {
+     "name": "model",
+     "type": "COMBO",
+     "widget": {
+      "name": "model"
+     },
+     "link": null
+    },
+    {
+     "name": "device",
+     "type": "COMBO",
+     "widget": {
+      "name": "device"
+     },
+     "link": null
+    },
+    {
+     "name": "blocks_to_swap",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "blocks_to_swap"
+     },
+     "link": null
+    },
+    {
+     "name": "swap_io_components",
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "swap_io_components"
+     },
+     "link": null
+    },
+    {
+     "name": "offload_device",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "offload_device"
+     },
+     "link": null
+    },
+    {
+     "name": "cache_model",
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "cache_model"
+     },
+     "link": null
+    },
+    {
+     "name": "attention_mode",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "attention_mode"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "SEEDVR2_DIT",
+     "type": "SEEDVR2_DIT",
+     "links": [
+      7
+     ]
+    }
+   ],
+   "widgets_values": [
+    "seedvr2_ema_3b_fp16.safetensors",
+    "cuda:0",
+    0,
+    false,
+    "cpu",
+    false,
+    "sdpa"
+   ],
+   "properties": {
+    "aux_id": "numz/ComfyUI-SeedVR2_VideoUpscaler",
+    "ver": "f7362118d67db1045f4374428a0f5c814c7d0b7a",
+    "Node name for S&R": "SeedVR2LoadDiTModel"
+   },
+   "title": "SeedVR2 model (3B = gentle, 7B = stronger)",
+   "color": "#322",
+   "bgcolor": "#533"
+  },
+  {
+   "id": 7,
+   "type": "SeedVR2LoadVAEModel",
+   "pos": [
+    0,
+    870
+   ],
+   "size": [
+    380,
+    330
+   ],
+   "flags": {},
+   "order": 6,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "torch_compile_args",
+     "shape": 7,
+     "type": "TORCH_COMPILE_ARGS",
+     "link": null
+    },
+    {
+     "name": "model",
+     "type": "COMBO",
+     "widget": {
+      "name": "model"
+     },
+     "link": null
+    },
+    {
+     "name": "device",
+     "type": "COMBO",
+     "widget": {
+      "name": "device"
+     },
+     "link": null
+    },
+    {
+     "name": "encode_tiled",
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "encode_tiled"
+     },
+     "link": null
+    },
+    {
+     "name": "encode_tile_size",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "encode_tile_size"
+     },
+     "link": null
+    },
+    {
+     "name": "encode_tile_overlap",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "encode_tile_overlap"
+     },
+     "link": null
+    },
+    {
+     "name": "decode_tiled",
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "decode_tiled"
+     },
+     "link": null
+    },
+    {
+     "name": "decode_tile_size",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "decode_tile_size"
+     },
+     "link": null
+    },
+    {
+     "name": "decode_tile_overlap",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "decode_tile_overlap"
+     },
+     "link": null
+    },
+    {
+     "name": "tile_debug",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "tile_debug"
+     },
+     "link": null
+    },
+    {
+     "name": "offload_device",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "offload_device"
+     },
+     "link": null
+    },
+    {
+     "name": "cache_model",
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "cache_model"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "SEEDVR2_VAE",
+     "type": "SEEDVR2_VAE",
+     "links": [
+      8
+     ]
+    }
+   ],
+   "widgets_values": [
+    "ema_vae_fp16.safetensors",
+    "cuda:0",
+    true,
+    1024,
+    128,
+    true,
+    768,
+    128,
+    "false",
+    "cpu",
+    false
+   ],
+   "properties": {
+    "aux_id": "numz/ComfyUI-SeedVR2_VideoUpscaler",
+    "ver": "f7362118d67db1045f4374428a0f5c814c7d0b7a",
+    "Node name for S&R": "SeedVR2LoadVAEModel"
+   }
+  },
+  {
+   "id": 8,
+   "type": "SeedVR2VideoUpscaler",
+   "pos": [
+    1100,
+    0
+   ],
+   "size": [
+    380,
+    420
+   ],
+   "flags": {},
+   "order": 7,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "link": 6
+    },
+    {
+     "name": "dit",
+     "type": "SEEDVR2_DIT",
+     "link": 7
+    },
+    {
+     "name": "vae",
+     "type": "SEEDVR2_VAE",
+     "link": 8
+    },
+    {
+     "name": "seed",
+     "type": "INT",
+     "widget": {
+      "name": "seed"
+     },
+     "link": null
+    },
+    {
+     "name": "resolution",
+     "type": "INT",
+     "widget": {
+      "name": "resolution"
+     },
+     "link": 9
+    },
+    {
+     "name": "max_resolution",
+     "type": "INT",
+     "widget": {
+      "name": "max_resolution"
+     },
+     "link": null
+    },
+    {
+     "name": "batch_size",
+     "type": "INT",
+     "widget": {
+      "name": "batch_size"
+     },
+     "link": null
+    },
+    {
+     "name": "uniform_batch_size",
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "uniform_batch_size"
+     },
+     "link": null
+    },
+    {
+     "name": "color_correction",
+     "type": "COMBO",
+     "widget": {
+      "name": "color_correction"
+     },
+     "link": null
+    },
+    {
+     "name": "temporal_overlap",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "temporal_overlap"
+     },
+     "link": null
+    },
+    {
+     "name": "prepend_frames",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "prepend_frames"
+     },
+     "link": null
+    },
+    {
+     "name": "input_noise_scale",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "input_noise_scale"
+     },
+     "link": null
+    },
+    {
+     "name": "latent_noise_scale",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "latent_noise_scale"
+     },
+     "link": null
+    },
+    {
+     "name": "offload_device",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "offload_device"
+     },
+     "link": null
+    },
+    {
+     "name": "enable_debug",
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "enable_debug"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      10,
+      14
+     ]
+    }
+   ],
+   "widgets_values": [
+    42,
+    "fixed",
+    1080,
+    0,
+    33,
+    true,
+    "lab",
+    3,
+    0,
+    0.0,
+    0.0,
+    "cpu",
+    false
+   ],
+   "properties": {
+    "aux_id": "numz/ComfyUI-SeedVR2_VideoUpscaler",
+    "ver": "f7362118d67db1045f4374428a0f5c814c7d0b7a",
+    "Node name for S&R": "SeedVR2VideoUpscaler"
+   },
+   "title": "SeedVR2 restore"
+  },
+  {
+   "id": 9,
+   "type": "CreateVideo",
+   "pos": [
+    1520,
+    0
+   ],
+   "size": [
+    240,
+    80
+   ],
+   "flags": {},
+   "order": 8,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 10
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 11,
+     "shape": 7
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 12,
+     "widget": {
+      "name": "fps"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      13
+     ]
+    }
+   ],
+   "widgets_values": [
+    24
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "CreateVideo"
+   }
+  },
+  {
+   "id": 10,
+   "type": "SaveVideo",
+   "pos": [
+    1800,
+    0
+   ],
+   "size": [
+    420,
+    560
+   ],
+   "flags": {},
+   "order": 9,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 13
+    }
+   ],
+   "outputs": [],
+   "widgets_values": [
+    "video/SeedVR2",
+    "auto",
+    "auto"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "SaveVideo"
+   },
+   "title": "Restored video"
+  },
+  {
+   "id": 11,
+   "type": "ImageResizeKJv2",
+   "pos": [
+    1520,
+    600
+   ],
+   "size": [
+    300,
+    260
+   ],
+   "flags": {},
+   "order": 10,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "link": 15
+    },
+    {
+     "name": "mask",
+     "type": "MASK",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "width",
+     "type": "INT",
+     "link": 16,
+     "widget": {
+      "name": "width"
+     }
+    },
+    {
+     "name": "height",
+     "type": "INT",
+     "link": 17,
+     "widget": {
+      "name": "height"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      18
+     ]
+    },
+    {
+     "name": "width",
+     "type": "INT",
+     "links": []
+    },
+    {
+     "name": "height",
+     "type": "INT",
+     "links": []
+    },
+    {
+     "name": "mask",
+     "type": "MASK",
+     "links": []
+    }
+   ],
+   "widgets_values": [
+    1024,
+    1536,
+    "lanczos",
+    "stretch",
+    "0, 0, 0",
+    "center",
+    2,
+    "cpu"
+   ],
+   "properties": {
+    "cnr_id": "comfyui-kjnodes",
+    "ver": "d0d61754bf7fa57f2abb4714cdf79058f5862a55",
+    "Node name for S&R": "ImageResizeKJv2"
+   },
+   "title": "Original at output size (for comparison)"
+  },
+  {
+   "id": 12,
+   "type": "GetImageSizeAndCount",
+   "pos": [
+    1520,
+    900
+   ],
+   "size": [
+    230,
+    110
+   ],
+   "flags": {},
+   "order": 11,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "link": 14
+    }
+   ],
+   "outputs": [
+    {
+     "name": "image",
+     "type": "IMAGE",
+     "links": [
+      19
+     ]
+    },
+    {
+     "name": "width",
+     "type": "INT",
+     "links": [
+      16
+     ]
+    },
+    {
+     "name": "height",
+     "type": "INT",
+     "links": [
+      17
+     ]
+    },
+    {
+     "name": "count",
+     "type": "INT",
+     "links": []
+    }
+   ],
+   "widgets_values": [],
+   "properties": {
+    "cnr_id": "comfyui-kjnodes",
+    "ver": "d0d61754bf7fa57f2abb4714cdf79058f5862a55",
+    "Node name for S&R": "GetImageSizeAndCount"
+   },
+   "title": "Output size"
+  },
+  {
+   "id": 13,
+   "type": "ImageStitch",
+   "pos": [
+    1860,
+    600
+   ],
+   "size": [
+    270,
+    150
+   ],
+   "flags": {},
+   "order": 12,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "image1",
+     "type": "IMAGE",
+     "link": 18
+    },
+    {
+     "name": "image2",
+     "type": "IMAGE",
+     "link": 19,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      20
+     ]
+    }
+   ],
+   "widgets_values": [
+    "right",
+    false,
+    0,
+    "white"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "ImageStitch"
+   },
+   "title": "Side by side (before | after)"
+  },
+  {
+   "id": 14,
+   "type": "CreateVideo",
+   "pos": [
+    1860,
+    800
+   ],
+   "size": [
+    240,
+    80
+   ],
+   "flags": {},
+   "order": 13,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 20
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 21,
+     "shape": 7
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 22,
+     "widget": {
+      "name": "fps"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      23
+     ]
+    }
+   ],
+   "widgets_values": [
+    24
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "CreateVideo"
+   }
+  },
+  {
+   "id": 15,
+   "type": "SaveVideo",
+   "pos": [
+    2260,
+    0
+   ],
+   "size": [
+    600,
+    560
+   ],
+   "flags": {},
+   "order": 14,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 23
+    }
+   ],
+   "outputs": [],
+   "widgets_values": [
+    "video/SeedVR2_compare",
+    "auto",
+    "auto"
+   ],
+   "properties": {
+    "cnr_id": "comfy-core",
+    "ver": "0.18.2",
+    "Node name for S&R": "SaveVideo"
+   },
+   "title": "Before | after comparison"
+  },
+  {
+   "id": 16,
+   "type": "MarkdownNote",
+   "pos": [
+    0,
+    -560
+   ],
+   "size": [
+    560,
+    520
+   ],
+   "flags": {},
+   "order": 15,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [],
+   "widgets_values": [
+    "## SeedVR2 restore (sharpen and clean up a finished clip)\n\n1. **Load Video**: upload the clip.\n2. Queue. You get the restored video and a before | after comparison in `output/video`. The audio is copied from your original.\n\nSettings (red):\n- **Scale**: 1.0 keeps the size (just adds detail). 1.5 or 2.0 also upscales, and takes much longer.\n- **SeedVR2 model**: `seedvr2_ema_3b_fp16` (default) is gentler and faster. `seedvr2_ema_7b_fp16` restores more but is about twice as slow; `..._7b_sharp_...` pushes detail further. Models not on the pod download themselves the first time you pick them (several GB, a few minutes).\n\nIn **SeedVR2 restore**:\n- **color_correction** `lab` keeps the original colors.\n- **batch_size** (33): frames processed together. Bigger = steadier but more memory. Use 4n+1 numbers (17, 33, 49...). Out of memory: lower it to 17.\n- **input_noise_scale**: if the result looks plasticky or over-sharpened, try 0.1-0.2.\n\nFirst run takes longer (model loading)."
+   ],
+   "properties": {
+    "Node name for S&R": "MarkdownNote"
+   },
+   "title": "How to use"
+  }
+ ],
+ "links": [
+  [
+   1,
+   1,
+   0,
+   2,
+   0,
+   "VIDEO"
+  ],
+  [
+   2,
+   2,
+   0,
+   3,
+   0,
+   "IMAGE"
+  ],
+  [
+   3,
+   3,
+   1,
+   5,
+   0,
+   "INT"
+  ],
+  [
+   4,
+   3,
+   2,
+   5,
+   1,
+   "INT"
+  ],
+  [
+   5,
+   4,
+   0,
+   5,
+   2,
+   "FLOAT"
+  ],
+  [
+   6,
+   2,
+   0,
+   8,
+   0,
+   "IMAGE"
+  ],
+  [
+   7,
+   6,
+   0,
+   8,
+   1,
+   "SEEDVR2_DIT"
+  ],
+  [
+   8,
+   7,
+   0,
+   8,
+   2,
+   "SEEDVR2_VAE"
+  ],
+  [
+   9,
+   5,
+   1,
+   8,
+   4,
+   "INT"
+  ],
+  [
+   10,
+   8,
+   0,
+   9,
+   0,
+   "IMAGE"
+  ],
+  [
+   11,
+   2,
+   1,
+   9,
+   1,
+   "AUDIO"
+  ],
+  [
+   12,
+   2,
+   2,
+   9,
+   2,
+   "FLOAT"
+  ],
+  [
+   13,
+   9,
+   0,
+   10,
+   0,
+   "VIDEO"
+  ],
+  [
+   14,
+   8,
+   0,
+   12,
+   0,
+   "IMAGE"
+  ],
+  [
+   15,
+   2,
+   0,
+   11,
+   0,
+   "IMAGE"
+  ],
+  [
+   16,
+   12,
+   1,
+   11,
+   2,
+   "INT"
+  ],
+  [
+   17,
+   12,
+   2,
+   11,
+   3,
+   "INT"
+  ],
+  [
+   18,
+   11,
+   0,
+   13,
+   0,
+   "IMAGE"
+  ],
+  [
+   19,
+   12,
+   0,
+   13,
+   1,
+   "IMAGE"
+  ],
+  [
+   20,
+   13,
+   0,
+   14,
+   0,
+   "IMAGE"
+  ],
+  [
+   21,
+   2,
+   1,
+   14,
+   1,
+   "AUDIO"
+  ],
+  [
+   22,
+   2,
+   2,
+   14,
+   2,
+   "FLOAT"
+  ],
+  [
+   23,
+   14,
+   0,
+   15,
+   0,
+   "VIDEO"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {
+  "ds": {
+   "scale": 0.6,
+   "offset": [
+    100,
+    700
+   ]
+  },
+  "frontendVersion": "1.42.8"
+ },
+ "version": 0.4
+}
+WORKFLOW_EOF_4
+fi
 log "Workflows are in the sidebar under Sulphur_NVFP4"
 
 # --- 5. Extra ComfyUI startup options ----------------------------------------------
@@ -11502,6 +14981,55 @@ fi
 
 # --- 6. Wait for the PyTorch upgrade before ComfyUI starts ------------------------
 wait "$TORCH_PID" 2>/dev/null || true
+
+# --- 7. SeedVR2 custom node (after the PyTorch upgrade, so it can't change PyTorch) --
+SEEDVR2_COMMIT="f7362118d67db1045f4374428a0f5c814c7d0b7a"   # version the workflow was built for
+install_seedvr2() {
+  local dir="/app/ComfyUI/custom_nodes/ComfyUI-SeedVR2_VideoUpscaler"
+  local py="$BLACKWELL_PYTHON"
+  if [ ! -f "$dir/__init__.py" ]; then
+    rm -rf "$dir"
+    if ! { git clone -q https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler "$dir" \
+           && git -C "$dir" checkout -q "$SEEDVR2_COMMIT"; } 2>/dev/null; then
+      rm -rf "$dir"; mkdir -p "$dir"
+      curl -fsSL "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/archive/$SEEDVR2_COMMIT.tar.gz" \
+        | tar -xz --strip-components=1 -C "$dir" || { rm -rf "$dir"; log "WARNING: couldn't download the SeedVR2 node"; return 1; }
+    fi
+  fi
+  [ -x "$py" ] || return 0
+  # Install only what's missing, and pin PyTorch so nothing replaces it.
+  local missing
+  missing="$("$py" - <<'PY'
+import importlib.util
+mods = {"omegaconf": "omegaconf>=2.3.0", "diffusers": "diffusers>=0.33.1", "peft": "peft>=0.17.0",
+        "rotary_embedding_torch": "rotary_embedding_torch>=0.5.3", "gguf": "gguf",
+        "cv2": "opencv-python-headless", "matplotlib": "matplotlib"}
+print(" ".join(v for k, v in mods.items() if importlib.util.find_spec(k) is None))
+PY
+)"
+  if [ -n "$missing" ]; then
+    local pins; pins="$(mktemp)"
+    "$py" - >"$pins" <<'PY'
+from importlib.metadata import version, PackageNotFoundError
+for p in ("torch", "torchvision", "torchaudio"):
+    try:
+        print("%s==%s" % (p, version(p)))
+    except PackageNotFoundError:
+        pass
+PY
+    local inst
+    if "$py" -m uv --version >/dev/null 2>&1; then inst=("$py" -m uv pip install --python "$py")
+    else inst=("$py" -m pip install --quiet); fi
+    # shellcheck disable=SC2086
+    if ! "${inst[@]}" $missing -c "$pins" >/tmp/seedvr2-install.log 2>&1; then
+      rm -f "$pins"
+      log "WARNING: couldn't install SeedVR2's Python packages (see /tmp/seedvr2-install.log)"; return 1
+    fi
+    rm -f "$pins"
+  fi
+  log "SeedVR2 node ready"
+}
+if is_true "${DOWNLOAD_SEEDVR2:-true}"; then install_seedvr2 || true; fi
 
 if [ "$FAILED" -gt 0 ]; then
   log "DONE with $FAILED failed download(s) in $((SECONDS - START))s - see WARNING lines above."
